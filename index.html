@@ -2191,7 +2191,11 @@ window.switchDashTab = (tab) => {
 
 
 
-const API_BASE = 'https://api.vikco.qzz.io/api';
+const API_BASE = window.VIK_API_BASE || (
+    ['localhost', '127.0.0.1'].includes(window.location.hostname)
+        ? 'http://127.0.0.1:8787/api'
+        : 'https://api.vikco.qzz.io/api'
+);
 
 // API Authentication functions
 window.apiRegister = async (username, email, password, displayName) => {
@@ -2201,8 +2205,8 @@ window.apiRegister = async (username, email, password, displayName) => {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Registration failed');
-    localStorage.setItem('vik_token', data.token);
-    localStorage.setItem('vik_user', JSON.stringify(data.user));
+    if (data.token) localStorage.setItem('vik_token', data.token);
+    if (data.user) localStorage.setItem('vik_user', JSON.stringify(data.user));
     return data;
 };
 
@@ -2259,7 +2263,13 @@ window.submitRegister = async (e) => {
     const password = document.getElementById('reg-password').value;
     buttonState('auth-btn-register', 'CREATING…', true);
     try {
-        await window.apiRegister(username, email, password);
+        const result = await window.apiRegister(username, email, password);
+        if (result.requiresEmailConfirmation) {
+            showToast('Check your email to confirm your Supabase account, then sign in.');
+            switchAuthTab('login');
+            buttonState('auth-btn-register', 'CREATE ACCOUNT', false);
+            return;
+        }
         checkAuthState();
     } catch(e) {
         showToast('Register: ' + e.message);
@@ -2290,9 +2300,17 @@ function buttonState(id, text, disabled) {
 window.switchAuthTab = (tab) => {
     document.getElementById('auth-tab-login').style.display = tab === 'login' ? 'block' : 'none';
     document.getElementById('auth-tab-register').style.display = tab === 'register' ? 'block' : 'none';
-    document.querySelectorAll('.auth-tab-btn').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.auth-tab-btn').forEach(b => {
+        b.classList.remove('active');
+        b.style.color = 'var(--text-muted)';
+        b.style.borderBottom = '2px solid transparent';
+    });
     const btn = document.getElementById('tab-btn-' + tab);
-    if (btn) btn.classList.add('active');
+    if (btn) {
+        btn.classList.add('active');
+        btn.style.color = 'var(--neon)';
+        btn.style.borderBottom = '2px solid var(--neon)';
+    }
 };
 
 function showView(id) {
@@ -2917,6 +2935,23 @@ window.onload = () => {
 
 // Initialize VikIDE after all window-scoped functions are registered.
 window.checkAuthState?.();
+</script>
+<script type="module">
+    // Public browser configuration: safe to ship with a static GitHub Pages app.
+    // Never place a Supabase secret/service-role key here.
+    const SUPABASE_URL = 'https://sthnqdavutymyrqxmvdy.supabase.co';
+    const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_iVytHwrbqRAlrzR5GlnX5Q_L-TaOUPb';
+
+    try {
+        const response = await fetch(`${SUPABASE_URL}/auth/v1/settings`, {
+            headers: { apikey: SUPABASE_PUBLISHABLE_KEY }
+        });
+        window.supabaseConnection = response.ok;
+        console.info('[Supabase] ' + (response.ok ? 'Connection ready' : 'Connection check failed'));
+    } catch (error) {
+        window.supabaseConnection = false;
+        console.warn('[Supabase] Connection check unavailable:', error);
+    }
 </script>
 </body>
 </html>

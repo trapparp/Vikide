@@ -1,0 +1,4 @@
+# Copy this file to .dev.vars for local Wrangler development.
+# Get these from Supabase Project Settings → API Keys.
+SUPABASE_URL=https://your-project.supabase.co
+SUPABASE_PUBLISHABLE_KEY=sb_publishable_your-key

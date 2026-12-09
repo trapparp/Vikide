@@ -1,21 +1,69 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import { SignJWT } from 'jose';
 import { queryOne, queryAll, execute, generateId, now } from './db.js';
-import { hashPassword, verifyPassword, authenticate, requireRole } from './middleware.js';
+import { authenticate, requireRole } from './middleware.js';
 
-// ─── JWT helper ───
-function getExpiry(expiresIn) {
-  if (expiresIn === '30d') return Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60;
-  return Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60;
+async function supabaseAuth(c, path, payload, accessToken) {
+  const baseUrl = c.env.SUPABASE_URL?.replace(/\/$/, '');
+  const publishableKey = c.env.SUPABASE_PUBLISHABLE_KEY;
+  if (!baseUrl || !publishableKey) throw new Error('Supabase authentication is not configured');
+
+  const headers = {
+    apikey: publishableKey,
+    'Content-Type': 'application/json',
+    ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+  };
+  const response = await fetch(`${baseUrl}/auth/v1${path}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data?.msg || data?.error_description || data?.message || 'Supabase authentication failed');
+  }
+  return data;
 }
 
-async function signToken(userId, secret, expiresIn = '7d') {
-  const encoder = new TextEncoder();
-  return await new SignJWT({ userId })
-    .setProtectedHeader({ alg: 'HS256' })
-    .setExpirationTime(getExpiry(expiresIn))
-    .sign(encoder.encode(secret));
+function supabaseUserFrom(data) {
+  return data?.user || data?.data?.user || null;
+}
+
+function supabaseAccessTokenFrom(data) {
+  return data?.access_token || data?.session?.access_token || data?.data?.session?.access_token || null;
+}
+
+function usernameFromEmail(email, uid) {
+  return `${email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 13) || 'vik_user'}_${uid.slice(-6)}`;
+}
+
+async function ensureSupabaseUser(db, supabaseUser, preferredUsername, displayName) {
+  if (!supabaseUser?.id) {
+    throw new Error('Supabase did not return a user id. Check email confirmation and Auth settings.');
+  }
+  let user = await queryOne(db, 'SELECT * FROM users WHERE supabase_uid = ?', supabaseUser.id);
+  if (user) return user;
+
+  user = await queryOne(db, 'SELECT * FROM users WHERE email = ?', supabaseUser.email || '');
+  if (user) {
+    await execute(db, 'UPDATE users SET supabase_uid = ?, updated_at = ? WHERE id = ?', supabaseUser.id, now(), user.id);
+    return await queryOne(db, 'SELECT * FROM users WHERE id = ?', user.id);
+  }
+
+  const username = preferredUsername || usernameFromEmail(supabaseUser.email || 'vik_user', supabaseUser.id);
+  await execute(
+    db,
+    `INSERT INTO users (id, supabase_uid, username, email, password_hash, display_name, last_login)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    supabaseUser.id,
+    supabaseUser.id,
+    username,
+    supabaseUser.email || '',
+    'supabase-managed',
+    displayName || supabaseUser.user_metadata?.displayName || username,
+    now()
+  );
+  return await queryOne(db, 'SELECT * FROM users WHERE supabase_uid = ?', supabaseUser.id);
 }
 
 const app = new Hono();
@@ -24,6 +72,10 @@ const app = new Hono();
 const localDevelopmentOrigins = new Set([
   'http://127.0.0.1:8080',
   'http://localhost:8080',
+  'http://127.0.0.1:8765',
+  'http://localhost:8765',
+  'http://127.0.0.1:5174',
+  'http://localhost:5174',
 ]);
 
 app.use('/api/*', cors({
@@ -46,21 +98,21 @@ app.use('/api/*', async (c, next) => {
     const maxReqs = 60;
 
     // Clean old entries
-    await c.env.DB.prepare('DELETE FROM rate_limits WHERE timestamp < ?').bind(now_ts - windowMs).run();
+    await execute(c.env.HYPERDRIVE, 'DELETE FROM rate_limits WHERE timestamp < ?', now_ts - windowMs);
 
     // Check current count
-    const count = await c.env.DB.prepare(
+    const count = await queryOne(c.env.HYPERDRIVE,
       'SELECT COUNT(*) as count FROM rate_limits WHERE ip = ? AND timestamp > ?'
-    ).bind(ip, now_ts - windowMs).first();
+      , ip, now_ts - windowMs);
 
     if (count && count.count >= maxReqs) {
       return c.json({ error: 'Too many requests. Please slow down.' }, 429);
     }
 
     // Track this request
-    await c.env.DB.prepare(
+    await execute(c.env.HYPERDRIVE,
       'INSERT INTO rate_limits (id, ip, timestamp) VALUES (?, ?, ?)'
-    ).bind(generateId(), ip, now_ts).run();
+      , generateId(), ip, now_ts);
   } catch (err) {
     // Rate limiting shouldn't block requests if DB has issues
     console.error('Rate limit error:', err);
@@ -87,52 +139,40 @@ app.post('/api/auth/register', async (c) => {
       return c.json({ error: 'Password must be at least 6 characters' }, 400);
     }
 
-    // Check existing
-    const existingEmail = await queryOne(c.env.DB, 'SELECT id FROM users WHERE email = ?', email);
+    // Supabase owns passwords. D1 keeps Vik profiles, projects, and progress.
+    const existingEmail = await queryOne(c.env.HYPERDRIVE, 'SELECT id FROM users WHERE email = ?', email);
     if (existingEmail) return c.json({ error: 'Email already registered' }, 409);
 
-    const existingUser = await queryOne(c.env.DB, 'SELECT id FROM users WHERE username = ?', username);
+    const existingUser = await queryOne(c.env.HYPERDRIVE, 'SELECT id FROM users WHERE username = ?', username);
     if (existingUser) return c.json({ error: 'Username taken' }, 409);
 
-    const id = generateId();
-    const passwordHash = await hashPassword(password);
-
-    await execute(c.env.DB,
-      'INSERT INTO users (id, username, email, password_hash, display_name) VALUES (?, ?, ?, ?, ?)',
-      id, username, email, passwordHash, displayName || username
-    );
-
-    const token = await signToken(id, c.env.JWT_SECRET);
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-
-    await execute(c.env.DB,
-      'INSERT INTO login_sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)',
-      generateId(), id, token, expiresAt
-    );
+    const session = await supabaseAuth(c, '/signup', {
+      email, password, data: { username, displayName: displayName || username },
+    });
+    const supabaseUser = supabaseUserFrom(session);
+    const user = await ensureSupabaseUser(c.env.HYPERDRIVE, supabaseUser, username, displayName || username);
 
     return c.json({
       message: 'Account created successfully! Welcome to VIKco.',
-      user: { id, username, email, displayName: displayName || username, role: 'student', xp: 0, level: 1, streak: 0 },
-      token
+      user: { id: user.id, username: user.username, email: user.email, displayName: user.display_name, role: user.role, xp: user.xp, level: user.level, streak: user.streak },
+      token: supabaseAccessTokenFrom(session),
+      requiresEmailConfirmation: !supabaseAccessTokenFrom(session),
     }, 201);
   } catch (err) {
     console.error('Register error:', err);
-    return c.json({ error: 'Registration failed' }, 500);
+    const message = err instanceof Error ? err.message : 'Registration failed';
+    const status = message === 'Supabase authentication is not configured' ? 503 : 400;
+    return c.json({ error: message }, status);
   }
 });
 
 // POST /api/auth/login
 app.post('/api/auth/login', async (c) => {
   try {
-    const { email, password, rememberMe } = await c.req.json();
-
-    const user = await queryOne(c.env.DB,
-      'SELECT * FROM users WHERE email = ?', email
-    );
-    if (!user) return c.json({ error: 'Invalid email or password' }, 401);
-
-    const valid = await verifyPassword(password, user.password_hash);
-    if (!valid) return c.json({ error: 'Invalid email or password' }, 401);
+    const { email, password } = await c.req.json();
+    const session = await supabaseAuth(c, '/token?grant_type=password', { email, password });
+    const supabaseUser = supabaseUserFrom(session);
+    let user = await ensureSupabaseUser(c.env.HYPERDRIVE, supabaseUser);
 
     // Update streak
     const now_ = new Date();
@@ -153,19 +193,11 @@ app.post('/api/auth/login', async (c) => {
     const totalXp = (user.xp || 0) + xpEarned;
     const newLevel = Math.floor(totalXp / 500) + 1;
 
-    await execute(c.env.DB,
+    await execute(c.env.HYPERDRIVE,
       'UPDATE users SET last_login = ?, streak = ?, xp = ?, level = ? WHERE id = ?',
       now_.toISOString(), newStreak, totalXp, newLevel, user.id
     );
-
-    const expiresIn = rememberMe ? '30d' : '7d';
-    const token = await signToken(user.id, c.env.JWT_SECRET, expiresIn);
-    const expiresAt = new Date(Date.now() + (rememberMe ? 30 : 7) * 24 * 60 * 60 * 1000).toISOString();
-
-    await execute(c.env.DB,
-      'INSERT INTO login_sessions (id, user_id, token, expires_at, remember_me) VALUES (?, ?, ?, ?, ?)',
-      generateId(), user.id, token, expiresAt, rememberMe ? 1 : 0
-    );
+    user = await queryOne(c.env.HYPERDRIVE, 'SELECT * FROM users WHERE id = ?', user.id);
 
     return c.json({
       message: 'Welcome back!',
@@ -174,17 +206,19 @@ app.post('/api/auth/login', async (c) => {
         displayName: user.display_name, profilePicture: user.profile_picture,
         role: user.role, xp: totalXp, level: newLevel, streak: newStreak
       },
-      token, xpEarned
+      token: supabaseAccessTokenFrom(session), xpEarned
     });
   } catch (err) {
     console.error('Login error:', err);
-    return c.json({ error: 'Login failed' }, 500);
+    const message = err instanceof Error ? err.message : 'Login failed';
+    const status = message === 'Supabase authentication is not configured' ? 503 : 401;
+    return c.json({ error: message }, status);
   }
 });
 
 // GET /api/auth/profile
 app.get('/api/auth/profile', authenticate, async (c) => {
-  const user = await queryOne(c.env.DB, `
+  const user = await queryOne(c.env.HYPERDRIVE, `
     SELECT id, username, email, display_name, profile_picture, role, streak, xp, level, last_login, created_at
     FROM users WHERE id = ?
   `, c.user.id);
@@ -192,14 +226,14 @@ app.get('/api/auth/profile', authenticate, async (c) => {
   if (!user) return c.json({ error: 'User not found' }, 404);
 
   // Get counts
-  const projects = await queryAll(c.env.DB,
+  const projects = await queryAll(c.env.HYPERDRIVE,
     'SELECT id, name, language, updated_at FROM projects WHERE user_id = ? ORDER BY updated_at DESC LIMIT 5',
     c.user.id
   );
-  const achievementCount = await queryOne(c.env.DB,
+  const achievementCount = await queryOne(c.env.HYPERDRIVE,
     'SELECT COUNT(*) as count FROM user_achievements WHERE user_id = ?', c.user.id
   );
-  const lessonCount = await queryOne(c.env.DB,
+  const lessonCount = await queryOne(c.env.HYPERDRIVE,
     'SELECT COUNT(*) as count FROM lesson_completions WHERE user_id = ?', c.user.id
   );
 
@@ -222,13 +256,13 @@ app.patch('/api/auth/profile', authenticate, async (c) => {
 
     if (updates.length > 0) {
       values.push(c.user.id);
-      await execute(c.env.DB,
+      await execute(c.env.HYPERDRIVE,
         `UPDATE users SET ${updates.join(', ')}, updated_at = datetime('now') WHERE id = ?`,
         ...values
       );
     }
 
-    const user = await queryOne(c.env.DB,
+    const user = await queryOne(c.env.HYPERDRIVE,
       'SELECT id, username, email, display_name, profile_picture, role, xp, level, streak FROM users WHERE id = ?',
       c.user.id
     );
@@ -240,13 +274,12 @@ app.patch('/api/auth/profile', authenticate, async (c) => {
 
 // POST /api/auth/logout
 app.post('/api/auth/logout', authenticate, async (c) => {
-  await execute(c.env.DB, 'DELETE FROM login_sessions WHERE user_id = ?', c.user.id);
-  return c.json({ message: 'Logged out successfully' });
+  return c.json({ message: 'Logged out locally. Clear the Supabase token in the client.' });
 });
 
 // GET /api/auth/leaderboard
 app.get('/api/auth/leaderboard', async (c) => {
-  const users = await queryAll(c.env.DB, `
+  const users = await queryAll(c.env.HYPERDRIVE, `
     SELECT id, username, display_name, profile_picture, xp, level, streak,
       (SELECT COUNT(*) FROM user_achievements WHERE user_id = users.id) as achievement_count,
       (SELECT COUNT(*) FROM projects WHERE user_id = users.id) as project_count
@@ -269,13 +302,13 @@ app.get('/api/lessons', async (c) => {
   if (difficulty) { sql += ' AND difficulty = ?'; params.push(difficulty); }
   sql += ' ORDER BY "order" ASC';
 
-  const lessons = await queryAll(c.env.DB, sql, ...params);
+  const lessons = await queryAll(c.env.HYPERDRIVE, sql, ...params);
   return c.json(lessons);
 });
 
 // GET /api/lessons/:id
 app.get('/api/lessons/:id', async (c) => {
-  const lesson = await queryOne(c.env.DB, 'SELECT * FROM lessons WHERE id = ?', c.req.param('id'));
+  const lesson = await queryOne(c.env.HYPERDRIVE, 'SELECT * FROM lessons WHERE id = ?', c.req.param('id'));
   if (!lesson) return c.json({ error: 'Lesson not found' }, 404);
   return c.json(lesson);
 });
@@ -294,7 +327,7 @@ app.post('/api/lessons', authenticate, requireRole('teacher', 'admin'), async (c
     if (!validCategories.includes(data.category)) return c.json({ error: 'Invalid category' }, 400);
     if (!validDifficulties.includes(data.difficulty)) return c.json({ error: 'Invalid difficulty' }, 400);
 
-    await execute(c.env.DB,
+    await execute(c.env.HYPERDRIVE,
       'INSERT INTO lessons (id, title, description, category, difficulty, content, "order", xp_reward, author_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       id, data.title, data.description, data.category, data.difficulty, data.content,
       data.order || 1, data.xpReward || 50, c.user.id
@@ -308,10 +341,10 @@ app.post('/api/lessons', authenticate, requireRole('teacher', 'admin'), async (c
 
 // POST /api/lessons/:id/complete
 app.post('/api/lessons/:id/complete', authenticate, async (c) => {
-  const lesson = await queryOne(c.env.DB, 'SELECT id, xp_reward FROM lessons WHERE id = ?', c.req.param('id'));
+  const lesson = await queryOne(c.env.HYPERDRIVE, 'SELECT id, xp_reward FROM lessons WHERE id = ?', c.req.param('id'));
   if (!lesson) return c.json({ error: 'Lesson not found' }, 404);
 
-  const existing = await queryOne(c.env.DB,
+  const existing = await queryOne(c.env.HYPERDRIVE,
     'SELECT id FROM lesson_completions WHERE user_id = ? AND lesson_id = ?',
     c.user.id, lesson.id
   );
@@ -320,12 +353,12 @@ app.post('/api/lessons/:id/complete', authenticate, async (c) => {
     return c.json({ message: 'Already completed', xpEarned: 0 });
   }
 
-  await execute(c.env.DB,
+  await execute(c.env.HYPERDRIVE,
     'INSERT INTO lesson_completions (id, user_id, lesson_id) VALUES (?, ?, ?)',
     generateId(), c.user.id, lesson.id
   );
 
-  await execute(c.env.DB,
+  await execute(c.env.HYPERDRIVE,
     'UPDATE users SET xp = xp + ? WHERE id = ?',
     lesson.xp_reward, c.user.id
   );
@@ -335,7 +368,7 @@ app.post('/api/lessons/:id/complete', authenticate, async (c) => {
 
 // DELETE /api/lessons/:id (admin)
 app.delete('/api/lessons/:id', authenticate, requireRole('admin'), async (c) => {
-  await execute(c.env.DB, 'DELETE FROM lessons WHERE id = ?', c.req.param('id'));
+  await execute(c.env.HYPERDRIVE, 'DELETE FROM lessons WHERE id = ?', c.req.param('id'));
   return c.json({ message: 'Lesson deleted' });
 });
 
@@ -345,7 +378,7 @@ app.delete('/api/lessons/:id', authenticate, requireRole('admin'), async (c) => 
 
 // GET /api/projects
 app.get('/api/projects', authenticate, async (c) => {
-  const projects = await queryAll(c.env.DB,
+  const projects = await queryAll(c.env.HYPERDRIVE,
     'SELECT * FROM projects WHERE user_id = ? ORDER BY updated_at DESC',
     c.user.id
   );
@@ -359,7 +392,7 @@ app.post('/api/projects', authenticate, async (c) => {
     if (!name) return c.json({ error: 'Project name required' }, 400);
 
     const id = generateId();
-    await execute(c.env.DB,
+    await execute(c.env.HYPERDRIVE,
       'INSERT INTO projects (id, name, description, language, code, user_id) VALUES (?, ?, ?, ?, ?, ?)',
       id, name, description || null, language || 'vik', code || null, c.user.id
     );
@@ -372,7 +405,7 @@ app.post('/api/projects', authenticate, async (c) => {
 
 // PATCH /api/projects/:id
 app.patch('/api/projects/:id', authenticate, async (c) => {
-  const project = await queryOne(c.env.DB, 'SELECT * FROM projects WHERE id = ?', c.req.param('id'));
+  const project = await queryOne(c.env.HYPERDRIVE, 'SELECT * FROM projects WHERE id = ?', c.req.param('id'));
   if (!project) return c.json({ error: 'Project not found' }, 404);
   if (project.user_id !== c.user.id && c.user.role !== 'admin') {
     return c.json({ error: 'Not authorized' }, 403);
@@ -391,13 +424,13 @@ app.patch('/api/projects/:id', authenticate, async (c) => {
 
     if (updates.length > 0) {
       values.push(c.req.param('id'));
-      await execute(c.env.DB,
+      await execute(c.env.HYPERDRIVE,
         `UPDATE projects SET ${updates.join(', ')}, updated_at = datetime('now') WHERE id = ?`,
         ...values
       );
     }
 
-    const updated = await queryOne(c.env.DB, 'SELECT * FROM projects WHERE id = ?', c.req.param('id'));
+    const updated = await queryOne(c.env.HYPERDRIVE, 'SELECT * FROM projects WHERE id = ?', c.req.param('id'));
     return c.json(updated);
   } catch (err) {
     return c.json({ error: 'Failed to update project' }, 500);
@@ -406,12 +439,12 @@ app.patch('/api/projects/:id', authenticate, async (c) => {
 
 // DELETE /api/projects/:id
 app.delete('/api/projects/:id', authenticate, async (c) => {
-  const project = await queryOne(c.env.DB, 'SELECT * FROM projects WHERE id = ?', c.req.param('id'));
+  const project = await queryOne(c.env.HYPERDRIVE, 'SELECT * FROM projects WHERE id = ?', c.req.param('id'));
   if (!project) return c.json({ error: 'Project not found' }, 404);
   if (project.user_id !== c.user.id && c.user.role !== 'admin') {
     return c.json({ error: 'Not authorized' }, 403);
   }
-  await execute(c.env.DB, 'DELETE FROM projects WHERE id = ?', c.req.param('id'));
+  await execute(c.env.HYPERDRIVE, 'DELETE FROM projects WHERE id = ?', c.req.param('id'));
   return c.json({ message: 'Project deleted' });
 });
 
@@ -421,13 +454,13 @@ app.delete('/api/projects/:id', authenticate, async (c) => {
 
 // GET /api/achievements
 app.get('/api/achievements', async (c) => {
-  const achievements = await queryAll(c.env.DB, 'SELECT * FROM achievements ORDER BY xp_reward ASC');
+  const achievements = await queryAll(c.env.HYPERDRIVE, 'SELECT * FROM achievements ORDER BY xp_reward ASC');
   return c.json(achievements);
 });
 
 // GET /api/achievements/user
 app.get('/api/achievements/user', authenticate, async (c) => {
-  const achievements = await queryAll(c.env.DB, `
+  const achievements = await queryAll(c.env.HYPERDRIVE, `
     SELECT a.*, ua.unlocked_at
     FROM achievements a
     INNER JOIN user_achievements ua ON a.id = ua.achievement_id
@@ -439,20 +472,20 @@ app.get('/api/achievements/user', authenticate, async (c) => {
 
 // POST /api/achievements/:id/unlock
 app.post('/api/achievements/:id/unlock', authenticate, async (c) => {
-  const achievement = await queryOne(c.env.DB, 'SELECT * FROM achievements WHERE id = ?', c.req.param('id'));
+  const achievement = await queryOne(c.env.HYPERDRIVE, 'SELECT * FROM achievements WHERE id = ?', c.req.param('id'));
   if (!achievement) return c.json({ error: 'Achievement not found' }, 404);
 
-  const existing = await queryOne(c.env.DB,
+  const existing = await queryOne(c.env.HYPERDRIVE,
     'SELECT id FROM user_achievements WHERE user_id = ? AND achievement_id = ?',
     c.user.id, achievement.id
   );
   if (existing) return c.json({ message: 'Already unlocked', xpEarned: 0 });
 
-  await execute(c.env.DB,
+  await execute(c.env.HYPERDRIVE,
     'INSERT INTO user_achievements (id, user_id, achievement_id) VALUES (?, ?, ?)',
     generateId(), c.user.id, achievement.id
   );
-  await execute(c.env.DB,
+  await execute(c.env.HYPERDRIVE,
     'UPDATE users SET xp = xp + ? WHERE id = ?',
     achievement.xp_reward, c.user.id
   );
@@ -467,7 +500,7 @@ app.post('/api/achievements/:id/unlock', authenticate, async (c) => {
 // GET /api/daily
 app.get('/api/daily', async (c) => {
   const today = now().split('T')[0];
-  const challenge = await queryOne(c.env.DB,
+  const challenge = await queryOne(c.env.HYPERDRIVE,
     'SELECT * FROM daily_challenges WHERE date = ?', today
   );
   if (!challenge) return c.json({ message: 'No challenge today' });
@@ -476,21 +509,21 @@ app.get('/api/daily', async (c) => {
 
 // POST /api/daily/:id/complete
 app.post('/api/daily/:id/complete', authenticate, async (c) => {
-  const challenge = await queryOne(c.env.DB, 'SELECT * FROM daily_challenges WHERE id = ?', c.req.param('id'));
+  const challenge = await queryOne(c.env.HYPERDRIVE, 'SELECT * FROM daily_challenges WHERE id = ?', c.req.param('id'));
   if (!challenge) return c.json({ error: 'Challenge not found' }, 404);
 
-  const existing = await queryOne(c.env.DB,
+  const existing = await queryOne(c.env.HYPERDRIVE,
     'SELECT id FROM user_daily_challenges WHERE user_id = ? AND challenge_id = ?',
     c.user.id, challenge.id
   );
   if (existing) return c.json({ message: 'Already completed', xpEarned: 0 });
 
   const { code } = await c.req.json();
-  await execute(c.env.DB,
+  await execute(c.env.HYPERDRIVE,
     'INSERT INTO user_daily_challenges (id, user_id, challenge_id, code, xp_earned) VALUES (?, ?, ?, ?, ?)',
     generateId(), c.user.id, challenge.id, code || null, challenge.xp_reward
   );
-  await execute(c.env.DB,
+  await execute(c.env.HYPERDRIVE,
     'UPDATE users SET xp = xp + ? WHERE id = ?',
     challenge.xp_reward, c.user.id
   );
@@ -505,10 +538,10 @@ app.post('/api/daily/:id/complete', authenticate, async (c) => {
 // GET /api/admin/stats
 app.get('/api/admin/stats', authenticate, requireRole('admin'), async (c) => {
   const [userCount, lessonCount, projectCount, achievementCount] = await Promise.all([
-    queryOne(c.env.DB, 'SELECT COUNT(*) as count FROM users'),
-    queryOne(c.env.DB, 'SELECT COUNT(*) as count FROM lessons'),
-    queryOne(c.env.DB, 'SELECT COUNT(*) as count FROM projects'),
-    queryOne(c.env.DB, 'SELECT COUNT(*) as count FROM achievements'),
+    queryOne(c.env.HYPERDRIVE, 'SELECT COUNT(*) as count FROM users'),
+    queryOne(c.env.HYPERDRIVE, 'SELECT COUNT(*) as count FROM lessons'),
+    queryOne(c.env.HYPERDRIVE, 'SELECT COUNT(*) as count FROM projects'),
+    queryOne(c.env.HYPERDRIVE, 'SELECT COUNT(*) as count FROM achievements'),
   ]);
   return c.json({
     users: userCount?.count || 0,
@@ -520,7 +553,7 @@ app.get('/api/admin/stats', authenticate, requireRole('admin'), async (c) => {
 
 // GET /api/admin/users
 app.get('/api/admin/users', authenticate, requireRole('admin'), async (c) => {
-  const users = await queryAll(c.env.DB, `
+  const users = await queryAll(c.env.HYPERDRIVE, `
     SELECT id, username, email, display_name, role, xp, level, streak, created_at
     FROM users ORDER BY created_at DESC
   `);
@@ -533,13 +566,13 @@ app.patch('/api/admin/users/:id/role', authenticate, requireRole('admin'), async
   if (!['student', 'teacher', 'admin'].includes(role)) {
     return c.json({ error: 'Invalid role' }, 400);
   }
-  await execute(c.env.DB, 'UPDATE users SET role = ? WHERE id = ?', role, c.req.param('id'));
+  await execute(c.env.HYPERDRIVE, 'UPDATE users SET role = ? WHERE id = ?', role, c.req.param('id'));
   return c.json({ message: 'Role updated' });
 });
 
 // DELETE /api/admin/users/:id
 app.delete('/api/admin/users/:id', authenticate, requireRole('admin'), async (c) => {
-  await execute(c.env.DB, 'DELETE FROM users WHERE id = ?', c.req.param('id'));
+  await execute(c.env.HYPERDRIVE, 'DELETE FROM users WHERE id = ?', c.req.param('id'));
   return c.json({ message: 'User deleted' });
 });
 
@@ -550,9 +583,9 @@ app.delete('/api/admin/users/:id', authenticate, requireRole('admin'), async (c)
 // GET /api/teacher/stats
 app.get('/api/teacher/stats', authenticate, requireRole('teacher', 'admin'), async (c) => {
   const [studentCount, lessonCount, assignmentCount] = await Promise.all([
-    queryOne(c.env.DB, "SELECT COUNT(*) as count FROM users WHERE role = 'student'"),
-    queryOne(c.env.DB, 'SELECT COUNT(*) as count FROM lessons'),
-    queryOne(c.env.DB, 'SELECT COUNT(*) as count FROM assignments'),
+    queryOne(c.env.HYPERDRIVE, "SELECT COUNT(*) as count FROM users WHERE role = 'student'"),
+    queryOne(c.env.HYPERDRIVE, 'SELECT COUNT(*) as count FROM lessons'),
+    queryOne(c.env.HYPERDRIVE, 'SELECT COUNT(*) as count FROM assignments'),
   ]);
   return c.json({
     students: studentCount?.count || 0,
@@ -577,30 +610,30 @@ app.get('/api/teacher/students', authenticate, requireRole('teacher', 'admin'), 
   }
   sql += ' ORDER BY u.xp DESC';
 
-  const students = await queryAll(c.env.DB, sql, ...params);
+  const students = await queryAll(c.env.HYPERDRIVE, sql, ...params);
   return c.json(students);
 });
 
 // GET /api/teacher/students/:id/progress
 app.get('/api/teacher/students/:id/progress', authenticate, requireRole('teacher', 'admin'), async (c) => {
-  const student = await queryOne(c.env.DB, `
+  const student = await queryOne(c.env.HYPERDRIVE, `
     SELECT id, username, display_name, email, xp, level, streak FROM users WHERE id = ? AND role = 'student'
   `, c.req.param('id'));
 
   if (!student) return c.json({ error: 'Student not found' }, 404);
 
   const [completedLessons, achievements, projects] = await Promise.all([
-    queryAll(c.env.DB, `
+    queryAll(c.env.HYPERDRIVE, `
       SELECT l.id, l.title, l.category, l.difficulty, l.xp_reward, lc.created_at as completed_at
       FROM lesson_completions lc INNER JOIN lessons l ON l.id = lc.lesson_id
       WHERE lc.user_id = ? ORDER BY lc.created_at DESC
     `, student.id),
-    queryAll(c.env.DB, `
+    queryAll(c.env.HYPERDRIVE, `
       SELECT a.name, a.description, a.xp_reward, ua.unlocked_at
       FROM user_achievements ua INNER JOIN achievements a ON a.id = ua.achievement_id
       WHERE ua.user_id = ? ORDER BY ua.unlocked_at DESC
     `, student.id),
-    queryAll(c.env.DB, 'SELECT id, name, language, created_at FROM projects WHERE user_id = ? ORDER BY created_at DESC', student.id),
+    queryAll(c.env.HYPERDRIVE, 'SELECT id, name, language, created_at FROM projects WHERE user_id = ? ORDER BY created_at DESC', student.id),
   ]);
 
   return c.json({ ...student, completedLessons, achievements, projects });
@@ -608,7 +641,7 @@ app.get('/api/teacher/students/:id/progress', authenticate, requireRole('teacher
 
 // GET /api/teacher/assignments
 app.get('/api/teacher/assignments', authenticate, requireRole('teacher', 'admin'), async (c) => {
-  const assignments = await queryAll(c.env.DB, `
+  const assignments = await queryAll(c.env.HYPERDRIVE, `
     SELECT a.*, l.title as lesson_title FROM assignments a
     INNER JOIN lessons l ON l.id = a.lesson_id ORDER BY a.created_at DESC
   `);
@@ -623,7 +656,7 @@ app.post('/api/teacher/assignments', authenticate, requireRole('teacher', 'admin
       return c.json({ error: 'Missing required fields' }, 400);
     }
     const id = generateId();
-    await execute(c.env.DB,
+    await execute(c.env.HYPERDRIVE,
       'INSERT INTO assignments (id, title, description, lesson_id, due_date) VALUES (?, ?, ?, ?, ?)',
       id, title, description, lessonId, dueDate || null
     );
@@ -638,7 +671,7 @@ app.post('/api/teacher/lessons', authenticate, requireRole('teacher', 'admin'), 
   // Reuse the lesson creation logic
   const data = await c.req.json();
   const id = generateId();
-  await execute(c.env.DB,
+  await execute(c.env.HYPERDRIVE,
     'INSERT INTO lessons (id, title, description, category, difficulty, content, "order", xp_reward, author_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     id, data.title, data.description, data.category || 'python', data.difficulty || 'easy',
     data.content, data.order || 1, data.xpReward || 50, c.user.id

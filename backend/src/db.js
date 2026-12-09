@@ -1,31 +1,47 @@
-// Database helpers for Vik IDE on D1 (SQLite)
+// Database helpers for Vik IDE on Supabase Postgres via Cloudflare Hyperdrive.
+import postgres from 'postgres';
+
+const clients = new Map();
+
+function getClient(binding) {
+  const connectionString = binding?.connectionString || binding;
+  if (!connectionString) throw new Error('Supabase Postgres connection is not configured');
+  if (!clients.has(connectionString)) {
+    clients.set(connectionString, postgres(connectionString, {
+      max: 1,
+      prepare: false,
+      fetch_types: false,
+    }));
+  }
+  return clients.get(connectionString);
+}
+
+function pgSql(sql) {
+  let index = 0;
+  return sql.replace(/\?/g, () => `$${++index}`)
+    .replace(/datetime\('now'\)/g, 'now()');
+}
 
 /**
  * Run a query that returns all matching rows
  */
 export async function queryAll(db, sql, ...bind) {
-  let stmt = db.prepare(sql);
-  if (bind.length > 0) stmt = stmt.bind(...bind);
-  const { results } = await stmt.all();
-  return results || [];
+  return await getClient(db).unsafe(pgSql(sql), bind);
 }
 
 /**
  * Run a query that returns a single row (or null)
  */
 export async function queryOne(db, sql, ...bind) {
-  let stmt = db.prepare(sql);
-  if (bind.length > 0) stmt = stmt.bind(...bind);
-  return await stmt.first();
+  const rows = await getClient(db).unsafe(pgSql(sql), bind);
+  return rows[0] || null;
 }
 
 /**
  * Run a write query (INSERT, UPDATE, DELETE) - returns D1 result
  */
 export async function execute(db, sql, ...bind) {
-  let stmt = db.prepare(sql);
-  if (bind.length > 0) stmt = stmt.bind(...bind);
-  return await stmt.run();
+  return await getClient(db).unsafe(pgSql(sql), bind);
 }
 
 /**
