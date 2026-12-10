@@ -1,5 +1,4 @@
 import { Hono } from 'hono';
-import { cors } from 'hono/cors';
 import { queryOne, queryAll, execute, generateId, now } from './db.js';
 import { authenticate, requireRole } from './middleware.js';
 
@@ -78,15 +77,29 @@ const localDevelopmentOrigins = new Set([
   'http://localhost:5174',
 ]);
 
-app.use('/api/*', cors({
-  origin: (origin, c) => {
-    const productionOrigin = c.env?.FRONTEND_URL || 'https://vikco.qzz.io';
-    return !origin || origin === productionOrigin || localDevelopmentOrigins.has(origin)
-      ? origin || productionOrigin
-      : productionOrigin;
-  },
-  credentials: true,
-}));
+app.use('/api/*', async (c, next) => {
+  const origin = c.req.header('Origin');
+  const allowedOrigins = new Set([
+    'https://vikco.qd.je',
+    'http://vikco.qd.je',
+    'https://vikco.qzz.io',
+    ...localDevelopmentOrigins,
+  ]);
+
+  if (origin && allowedOrigins.has(origin)) {
+    c.header('Access-Control-Allow-Origin', origin);
+    c.header('Access-Control-Allow-Credentials', 'true');
+    c.header('Vary', 'Origin');
+  }
+
+  if (c.req.method === 'OPTIONS') {
+    c.header('Access-Control-Allow-Methods', 'GET,HEAD,PUT,POST,DELETE,PATCH,OPTIONS');
+    c.header('Access-Control-Allow-Headers', c.req.header('Access-Control-Request-Headers') || 'Content-Type,Authorization');
+    return new Response(null, { status: 204, headers: c.res.headers });
+  }
+
+  await next();
+});
 
 // ─── Rate limiting ───
 // Uses D1 database for rate limiting (since Workers are stateless)
