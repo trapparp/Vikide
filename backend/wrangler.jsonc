@@ -15,12 +15,6 @@
 			"custom_domain": true
 		}
 	],
-  "hyperdrive": [
-    {
-      "binding": "HYPERDRIVE",
-      "id": "b01290769e3542fe8a58112fffa520ae"
-    }
-  ],
 	"vars": {
 		"FRONTEND_URL": "https://vikco.qd.je"
 	},
