@@ -43,6 +43,10 @@ jobs:
             cp favicon.svg _site/favicon.svg
           fi
 
+          if [ -f "CNAME" ]; then
+            cp CNAME _site/CNAME
+          fi
+
       - name: Handle SPA routing
         run: cp _site/index.html _site/404.html
 
