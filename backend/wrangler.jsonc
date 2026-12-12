@@ -1,4 +1,5 @@
 {
+	// Cloudflare Worker deployment configuration.
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "vikide-api",
 	"compatibility_date": "2026-06-14",
