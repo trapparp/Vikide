@@ -80,11 +80,12 @@ const localDevelopmentOrigins = new Set([
 app.use('/api/*', async (c, next) => {
   const origin = c.req.header('Origin');
   const allowedOrigins = new Set([
+    c.env.FRONTEND_URL,
     'https://vikco.qd.je',
     'http://vikco.qd.je',
     'https://vikco.qzz.io',
     ...localDevelopmentOrigins,
-  ]);
+  ].filter(Boolean));
 
   if (origin && allowedOrigins.has(origin)) {
     c.header('Access-Control-Allow-Origin', origin);
