@@ -2222,19 +2222,34 @@ window.apiLogin = async (email, password) => {
     return data;
 };
 
-window.apiLogout = async () => {
+window.apiLogout = () => {
+    // Clear the local session immediately so a slow/unreachable API cannot
+    // leave the user stuck in the signed-in state.
     const token = localStorage.getItem('vik_token');
-    if (token) {
-        try {
-            await fetch(API_BASE + '/auth/logout', {
-                method: 'POST',
-                headers: { 'Authorization': 'Bearer ' + token }
-            });
-        } catch(e) { /* ignore logout errors */ }
-    }
     localStorage.removeItem('vik_token');
     localStorage.removeItem('vik_user');
+
+    // Update the UI immediately; server-side token revocation is best-effort.
     checkAuthState();
+
+    if (token) {
+        fetch(API_BASE + '/auth/logout', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + token }
+        }).catch((e) => console.warn('Server logout request failed:', e));
+    }
+};
+
+window.handleLogout = () => {
+    try {
+        window.apiLogout();
+    } catch (e) {
+        console.error('Logout failed:', e);
+        // Never leave a stale local session if a UI update throws.
+        localStorage.removeItem('vik_token');
+        localStorage.removeItem('vik_user');
+        window.location.reload();
+    }
 };
 
 // Anonymous login: generate random credentials
